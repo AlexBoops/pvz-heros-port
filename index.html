@@ -1,0 +1,144 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta name="robots" content="noindex,nofollow">
+<link rel="icon" href="data:,">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>PvZ Heroes</title>
+<style>
+html,body{margin:0;height:100%;background:#0c0f1c;overflow:hidden;touch-action:none}
+/* !important: the game sets its own canvas size when a battle starts */
+#c{width:var(--w)!important;height:var(--h)!important;position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);display:block;outline:none}
+#load{position:absolute;left:50%;bottom:12%;transform:translateX(-50%);width:220px;font:14px system-ui,sans-serif;color:#dfe6ff;text-align:center}
+#bar{height:6px;border-radius:3px;background:#28304f;margin-top:10px;overflow:hidden}#fill{height:100%;width:0;background:#7bd13a}
+</style>
+</head>
+<body>
+<canvas id="c" width="720" height="1280" tabindex="-1"></canvas>
+<div id="load"><span id="msg">Loading</span><div id="bar"><div id="fill"></div></div></div>
+<script src="Build/wem.e514052657.js"></script>
+<script src="Build/pvzaudio.a1de6a3319.js"></script>
+<script>
+// the game is made for a phone held upright: keep 9:16 inside any window
+var c = document.getElementById('c');
+function fit() { var h = innerHeight, w = Math.min(innerWidth, h * 9 / 16); h = Math.min(h, w * 16 / 9); var r = document.documentElement.style; r.setProperty('--w', Math.round(w) + 'px'); r.setProperty('--h', Math.round(h) + 'px'); }
+addEventListener('resize', fit); fit();
+// saves live in the browser (IndexedDB): write them when the page is hidden or closed, ask the browser never to clear them, and say so if it blocks them
+function flush() { if (window.unity) try { unity.SendMessage('PvzWebSave', 'Flush'); } catch (e) {} }
+document.addEventListener('visibilitychange', function () { if (document.hidden) flush(); });
+addEventListener('pagehide', flush);
+if (navigator.storage && navigator.storage.persist) navigator.storage.persisted().then(function (y) { if (!y) addEventListener('pointerup', function () { navigator.storage.persist(); }, {once: true}); }).catch(function () {});
+(function () {
+  function bad() { var d = document.createElement('div'); d.textContent = 'This browser is blocking storage, so your progress will not be saved. Tap to hide.'; d.style.cssText = 'position:fixed;top:0;left:0;right:0;z-index:9;padding:10px;background:#a32020;color:#fff;font:14px system-ui,sans-serif;text-align:center'; d.onclick = function () { d.remove(); }; document.body.appendChild(d); }
+  try { var q = indexedDB.open('pvzh-check'); q.onerror = bad; q.onsuccess = function () { q.result.close(); indexedDB.deleteDatabase('pvzh-check'); }; } catch (e) { bad(); }
+})();
+// Start of the packaged game page (web_package.py fills in PARTS and CONFIG). One version for both cases: with internet it downloads
+// what is missing and keeps it, without internet it runs from what this browser has kept.
+var PARTS = {"WebBuild.data": ["Build/WebBuild.73a8600cbb.data"], "WebBuild.framework.js": ["Build/WebBuild.framework.cbbf942fcf.js"], "WebBuild.loader.js": ["Build/WebBuild.loader.923398b49c.js"], "WebBuild.wasm": ["Build/WebBuild.0a9c49055d.wasm"]}, CONFIG = {"streamingAssetsUrl": "StreamingAssets", "companyName": "PopCap Games", "productName": "PvZ Heroes", "productVersion": "1.67.8", "autoSyncPersistentDataPath": true};
+var PVZ_FILES = {}; // path -> blob address of a kept game file: PvzFetch.jslib reads the game's files from here
+var FILES = {};     // path -> [short hash, size] of every game file of this version
+var BUNDLES = '/StreamingAssets/AssetBundles/', db = null;
+
+function json(u, other) { return fetch(u).then(function (r) { if (!r.ok) throw r.status; return r.json(); }).catch(function () { return other; }); }
+function done(q) { return new Promise(function (ok, no) { q.onsuccess = function () { ok(q.result); }; q.onerror = function () { no(q.error); }; }); }
+function table(mode) { return db.transaction('files', mode).objectStore('files'); }
+
+// Game files are kept in IndexedDB, because the game reads them with synchronous requests, which a service worker never sees.
+async function openStore() {
+  try {
+    var q = indexedDB.open('pvzh-files', 1); q.onupgradeneeded = function () { q.result.createObjectStore('files'); }; db = await done(q);
+    var r = await Promise.all([done(table('readonly').getAllKeys()), done(table('readonly').getAll())]), old = [];
+    r[0].forEach(function (p, i) { if (FILES[p] && FILES[p][0] === r[1][i].h) PVZ_FILES[p] = URL.createObjectURL(r[1][i].b); else old.push(p); });
+    if (old.length && Object.keys(FILES).length) { var t = table('readwrite'); old.forEach(function (p) { t.delete(p); }); } // from an older version
+  } catch (e) { console.warn('[files] not kept: ' + e); }
+}
+var PVZ_SYNC = [], busy = {}, storing = {}; // PVZ_SYNC: files the game had to stop for (for measuring)
+function pvzNeed(u) { // download a file, ready for the game as soon as it is here; storing it goes on in the background
+  var p = new URL(u, location.href).pathname; if (PVZ_FILES[p]) return Promise.resolve(true);
+  return busy[p] = busy[p] || (async function () {
+    try {
+      var r = await fetch(p); if (r.status !== 200) return false;
+      if (p.indexOf(BUNDLES)) { await r.arrayBuffer(); return true; } // sounds are kept by sw.js
+      var b = await r.blob(), now = PVZ_FILES[p] = URL.createObjectURL(b);
+      if (db && FILES[p]) storing[p] = (async function () {
+        try { await done(table('readwrite').put({h: FILES[p][0], b: b}, p)); PVZ_FILES[p] = URL.createObjectURL((await done(table('readonly').get(p))).b); setTimeout(function () { URL.revokeObjectURL(now); }, 60000); } // from disk: frees the memory copy
+        catch (e) { pvzKeep.full = true; }
+        delete storing[p];
+      })();
+      return true;
+    } finally { delete busy[p]; }
+  })();
+}
+async function pvzKeep(u) { // the same, and wait until it is stored
+  var p = new URL(u, location.href).pathname, ok = await pvzNeed(p); if (storing[p]) await storing[p]; return ok;
+}
+async function grab(list, width, step) {
+  var i = 0, n = 0, bad = 0;
+  await Promise.all(Array.from({length: width}, async function () {
+    while (i < list.length && !(step && step.stop)) { try { if (!await pvzKeep(list[i++])) bad++; } catch (e) { bad++; } if (step) step(++n / list.length); }
+  }));
+  return bad;
+}
+async function part(name, type, got) { // big files are stored in pieces: put them back together
+  var b = await Promise.all(PARTS[name].map(async function (u) { var r = await fetch(u); if (!r.ok) throw u + ': HTTP ' + r.status;
+    var c = [], d = r.body.getReader(), x; while (!(x = await d.read()).done) { c.push(x.value); got(x.value.length); } return new Blob(c); }));
+  var raw = await new Response(new Blob(b).stream().pipeThrough(new DecompressionStream('gzip'))).blob(); // stored compressed
+  return URL.createObjectURL(new Blob([raw], {type: type}));
+}
+async function worker() { // sw.js keeps the page, the program and the sounds
+  try {
+    var reg = await navigator.serviceWorker.register('sw.js'); try { await reg.update(); } catch (e) {} // update() fails without internet: keep the one we have
+    if (!navigator.serviceWorker.controller || reg.installing || reg.waiting) await new Promise(function (ok) { navigator.serviceWorker.addEventListener('controllerchange', ok, {once: true}); setTimeout(ok, 5000); });
+  } catch (e) {}
+}
+
+// "Save everything": afterwards the whole game works without internet
+async function cached() { var have = {}; try { for (var n of await caches.keys()) for (var r of await (await caches.open(n)).keys()) have[new URL(r.url).pathname] = 1; } catch (e) {} return have; }
+async function missing() {
+  var have = await cached();
+  return Object.keys(FILES).filter(function (p) { return !PVZ_FILES[p] && !have[p]; });
+}
+async function offer() {
+  if (!db || !navigator.onLine) return;
+  var list = await missing(); if (!list.length) return;
+  try { if (Date.now() - localStorage.getItem('pvzh-offer') < 7 * 864e5 && !/[?&]offline/.test(location.search)) return; } catch (e) {}
+  var mb = Math.ceil(list.reduce(function (a, p) { return a + FILES[p][1]; }, 0) / 1e6);
+  var box = document.createElement('div'), text = document.createElement('span'), yes = document.createElement('button'), no = document.createElement('button');
+  box.style.cssText = 'position:fixed;left:0;right:0;bottom:0;z-index:8;padding:10px;background:#10152af2;color:#dfe6ff;font:14px system-ui,sans-serif;text-align:center';
+  yes.style.cssText = no.style.cssText = 'margin:6px 0 0 10px;padding:8px 14px;border:0;border-radius:6px;font:inherit;background:#7bd13a;color:#10200a'; no.style.background = '#3a4468'; no.style.color = '#dfe6ff';
+  text.textContent = 'Play without internet too? This saves all game files in this browser (' + mb + ' MB). '; yes.textContent = 'Save all'; no.textContent = 'Not now';
+  box.append(text, yes, no); document.body.appendChild(box);
+  var hide = setTimeout(function () { box.remove(); }, 15000);  // it lies over the cards in the hand
+  no.onclick = function () { clearTimeout(hide); try { localStorage.setItem('pvzh-offer', Date.now()); } catch (e) {} box.remove(); };
+  yes.onclick = async function () {
+    clearTimeout(hide); yes.remove();
+    try { if (navigator.storage.persist) navigator.storage.persist(); var s = await navigator.storage.estimate(); if (s.quota - s.usage < mb * 1.1e6) { text.textContent = 'Not enough free space for this browser: ' + mb + ' MB needed. '; no.textContent = 'Close'; return; } } catch (e) {}
+    var step = function (p) { text.textContent = 'Saving game files: ' + Math.floor(100 * p) + '%. You can keep playing. '; }; step(0);
+    no.textContent = 'Stop'; no.onclick = function () { step.stop = true; box.remove(); };
+    var bad = await grab(list, 6, step); if (step.stop) return;
+    text.textContent = bad || pvzKeep.full ? 'Some files could not be saved. Reload the page to try again. ' : 'All saved: the game now works without internet. ';
+    no.textContent = 'Close'; no.onclick = function () { box.remove(); }; if (!bad) setTimeout(function () { box.remove(); }, 15000);
+  };
+}
+
+(async function () {
+  var msg = document.getElementById('msg'), fill = document.getElementById('fill');
+  try {
+    await worker();
+    FILES = await json('files.json', {}); await openStore();
+    // only what the start needs (web_package.py); everything else is downloaded when the game asks for it: PvzFetch.jslib, WebFetch.cs
+    var pre = await json('preload.json', {boot: [], sounds: [], bytes: 0}), sum = 0, got = function (n) { sum += n; if (pre.bytes) fill.style.width = Math.min(100, 100 * sum / pre.bytes) + '%'; };
+    var both = await Promise.all([part('WebBuild.data', 'application/octet-stream', got), part('WebBuild.wasm', 'application/wasm', got),
+      Promise.all(pre.boot.map(function (u) { return pvzNeed(u).catch(function () {}).then(function () { got(FILES[u] ? FILES[u][1] : 0); }); }))]), data = both[0], code = both[1];
+    await new Promise(function (ok, no) { var s = document.createElement('script'); s.src = PARTS['WebBuild.loader.js'][0]; s.onload = ok; s.onerror = function () { no('loader'); }; document.body.appendChild(s); });
+    window.unity = await createUnityInstance(c, Object.assign({arguments: [], dataUrl: data, codeUrl: code, frameworkUrl: PARTS['WebBuild.framework.js'][0]}, CONFIG, {devicePixelRatio: Math.min(devicePixelRatio || 1, 2)}), function (p) { fill.style.width = 100 * p + '%'; });
+    document.getElementById('load').remove();
+    var kept = await cached(); // the program and sound list may have been loaded before sw.js was in charge
+    for (var u of Object.values(PARTS).flat().map(function (u) { return '/' + u; }).concat(pre.sounds)) if (!kept[u] && !PVZ_FILES[u]) await (await fetch(u)).arrayBuffer();
+    offer();
+  } catch (e) { console.error('[start] ' + (e && e.stack || e)); msg.textContent = navigator.onLine ? 'The game could not start: ' + e : 'No internet, and this browser has not kept the game yet. Open it once with internet.'; }
+})();
+</script>
+</body>
+</html>

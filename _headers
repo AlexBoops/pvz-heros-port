@@ -1,0 +1,8 @@
+/*
+  X-Robots-Tag: noindex
+/Build/*
+  Cache-Control: private, max-age=31536000, immutable
+/StreamingAssets/*
+  Cache-Control: private, no-cache
+/StreamingAssets/AssetBundles/AssetPathsManifest
+  Content-Type: application/json

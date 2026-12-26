@@ -1,0 +1,319 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta name="robots" content="noindex,nofollow">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>Google Docs</title>
+<link rel="icon" type="image/x-icon" href="https://ssl.gstatic.com/docs/documents/images/kix-favicon7.ico">
+<link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin>
+<link rel="preconnect" href="https://fastly.jsdelivr.net" crossorigin>
+<link rel="preconnect" href="https://raw.githubusercontent.com" crossorigin>
+<style>
+  html, body { margin: 0; height: 100%; background: #0c0f1c; overflow: hidden; touch-action: none; }
+  /* !important: the game sets its own canvas size when a battle starts */
+  #c { width: var(--w) !important; height: var(--h) !important; position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); display: block; outline: none; }
+  #load { position: absolute; left: 50%; bottom: 12%; transform: translateX(-50%); width: 240px; font: 14px system-ui, sans-serif; color: #dfe6ff; text-align: center; z-index: 10; }
+  #bar { height: 6px; border-radius: 3px; background: #28304f; margin-top: 10px; overflow: hidden; }
+  #fill { height: 100%; width: 0; background: #7bd13a; transition: width 0.1s linear; }
+  #ab-btn {
+    position: fixed; bottom: 10px; right: 10px; z-index: 2147483647;
+    background: rgba(18, 18, 22, 0.88); color: #fff; border: 1px solid rgba(255, 255, 255, 0.3);
+    border-radius: 6px; padding: 6px 10px; font: 700 11px system-ui, -apple-system, sans-serif;
+    cursor: pointer; opacity: 0.65;
+  }
+  #ab-btn:hover { opacity: 1; background: #fff; color: #111; }
+</style>
+</head>
+<body>
+<canvas id="c" width="720" height="1280" tabindex="-1"></canvas>
+<div id="load"><span id="msg">Loading…</span><div id="bar"><div id="fill"></div></div></div>
+<button id="ab-btn" type="button">about:blank</button>
+
+<script>
+// 9:16 portrait fit
+var c = document.getElementById('c');
+function fit() {
+  var h = innerHeight, w = Math.min(innerWidth, h * 9 / 16);
+  h = Math.min(h, w * 16 / 9);
+  var r = document.documentElement.style;
+  r.setProperty('--w', Math.round(w) + 'px');
+  r.setProperty('--h', Math.round(h) + 'px');
+}
+addEventListener('resize', fit);
+fit();
+
+// about:blank cloak
+document.getElementById('ab-btn').onclick = function () {
+  var win = window.open('about:blank', '_blank');
+  if (!win || win.closed) return;
+  var clone = document.documentElement.cloneNode(true);
+  var btn = clone.querySelector('#ab-btn');
+  if (btn) btn.remove();
+  win.document.open();
+  win.document.write('<!DOCTYPE html>\n' + clone.outerHTML);
+  win.document.close();
+};
+
+// Flush IndexedDB saves on hide/close
+function flush() { if (window.unity) try { unity.SendMessage('PvzWebSave', 'Flush'); } catch (e) {} }
+document.addEventListener('visibilitychange', function () { if (document.hidden) flush(); });
+addEventListener('pagehide', flush);
+if (navigator.storage && navigator.storage.persist) {
+  navigator.storage.persisted().then(function (y) {
+    if (!y) addEventListener('pointerup', function () { navigator.storage.persist(); }, { once: true });
+  }).catch(function () {});
+}
+(function () {
+  function bad() {
+    var d = document.createElement('div');
+    d.textContent = 'This browser is blocking storage, so your progress will not be saved. Tap to hide.';
+    d.style.cssText = 'position:fixed;top:0;left:0;right:0;z-index:9;padding:10px;background:#a32020;color:#fff;font:14px system-ui,sans-serif;text-align:center';
+    d.onclick = function () { d.remove(); };
+    document.body.appendChild(d);
+  }
+  try {
+    var q = indexedDB.open('pvzh-check');
+    q.onerror = bad;
+    q.onsuccess = function () { q.result.close(); indexedDB.deleteDatabase('pvzh-check'); };
+  } catch (e) { bad(); }
+})();
+
+var MIRRORS = [
+  'https://cdn.jsdelivr.net/gh/AlexBoops/pvz-heros-port@main/',
+  'https://fastly.jsdelivr.net/gh/AlexBoops/pvz-heros-port@main/',
+  'https://raw.githubusercontent.com/AlexBoops/pvz-heros-port/main/'
+];
+var ACTIVE_BASE = MIRRORS[0];
+
+var PARTS = {
+  "WebBuild.data": ["Build/WebBuild.73a8600cbb.data"],
+  "WebBuild.framework.js": ["Build/WebBuild.framework.cbbf942fcf.js"],
+  "WebBuild.loader.js": ["Build/WebBuild.loader.923398b49c.js"],
+  "WebBuild.wasm": ["Build/WebBuild.0a9c49055d.wasm"]
+};
+var CONFIG = {
+  "streamingAssetsUrl": ACTIVE_BASE + "StreamingAssets",
+  "companyName": "PopCap Games",
+  "productName": "PvZ Heroes",
+  "productVersion": "1.67.8",
+  "autoSyncPersistentDataPath": true
+};
+
+// Always normalize to "/StreamingAssets/..." or "/Build/..." so mirror prefixes never double up
+function normPath(u) {
+  var s = String(u || '');
+  var m = s.match(/((?:StreamingAssets|Build)\/.*)$/i);
+  if (m) return '/' + m[1];
+  for (var i = 0; i < MIRRORS.length; i++) {
+    if (s.indexOf(MIRRORS[i]) === 0) {
+      s = s.slice(MIRRORS[i].length);
+      break;
+    }
+  }
+  if (/^https?:\/\//i.test(s)) {
+    try { s = new URL(s).pathname; } catch (e) {}
+  }
+  s = s.replace(/^\/?(?:gh\/)?AlexBoops\/pvz-heros-port(?:@main|\/main)\//i, '');
+  return '/' + s.replace(/^\.?\//, '');
+}
+
+// Proxy PVZ_FILES so PvzFetch.jslib finds blobs regardless of whether it passes a raw or normalized key
+var _pvzFilesRaw = {};
+var PVZ_FILES = new Proxy(_pvzFilesRaw, {
+  get: function (t, k) {
+    if (typeof k === 'string') return t[k] || t[normPath(k)];
+    return t[k];
+  },
+  set: function (t, k, v) {
+    if (typeof k === 'string') t[normPath(k)] = v;
+    t[k] = v;
+    return true;
+  },
+  has: function (t, k) {
+    if (typeof k === 'string') return (k in t) || (normPath(k) in t);
+    return k in t;
+  }
+});
+
+var FILES = {};
+var BUNDLES = '/StreamingAssets/AssetBundles/', db = null;
+var PVZ_SYNC = [], busy = {}, storing = {};
+
+var nativeFetch = window.fetch.bind(window);
+
+async function fetchMirror(relPath, init) {
+  var clean = normPath(relPath).replace(/^\/+/, '');
+  var lastErr;
+  for (var i = 0; i < MIRRORS.length; i++) {
+    try {
+      var r = await nativeFetch(MIRRORS[i] + clean, init);
+      if (r.ok) {
+        ACTIVE_BASE = MIRRORS[i];
+        return r;
+      }
+      lastErr = new Error(clean + ': HTTP ' + r.status);
+    } catch (e) {
+      lastErr = e;
+    }
+  }
+  throw lastErr || new Error('All mirrors failed for ' + clean);
+}
+
+// Intercept any StreamingAssets/ or Build/ fetch or XHR (even if prefixed with /gh/... or file://)
+window.fetch = function (input, init) {
+  var raw = typeof input === 'string' ? input : (input && input.url ? input.url : '');
+  if (!/^blob:/i.test(raw) && /(?:^|\/)(?:StreamingAssets|Build)\//i.test(raw)) {
+    return fetchMirror(raw, init);
+  }
+  return nativeFetch(input, init);
+};
+
+var nativeXhrOpen = XMLHttpRequest.prototype.open;
+XMLHttpRequest.prototype.open = function (method, url) {
+  if (typeof url === 'string' && !/^blob:/i.test(url) && /(?:^|\/)(?:StreamingAssets|Build)\//i.test(url)) {
+    arguments[1] = ACTIVE_BASE + normPath(url).replace(/^\/+/, '');
+  }
+  return nativeXhrOpen.apply(this, arguments);
+};
+
+function json(u, other) {
+  return fetchMirror(u).then(function (r) { return r.json(); }).catch(function () { return other; });
+}
+function done(q) {
+  return new Promise(function (ok, no) {
+    q.onsuccess = function () { ok(q.result); };
+    q.onerror = function () { no(q.error); };
+  });
+}
+function table(mode) { return db.transaction('files', mode).objectStore('files'); }
+
+async function openStore() {
+  try {
+    var q = indexedDB.open('pvzh-files', 1);
+    q.onupgradeneeded = function () { q.result.createObjectStore('files'); };
+    db = await done(q);
+    var r = await Promise.all([done(table('readonly').getAllKeys()), done(table('readonly').getAll())]), old = [];
+    r[0].forEach(function (p, i) {
+      if (FILES[p] && FILES[p][0] === r[1][i].h) PVZ_FILES[p] = URL.createObjectURL(r[1][i].b);
+      else old.push(p);
+    });
+    if (old.length && Object.keys(FILES).length) {
+      var t = table('readwrite');
+      old.forEach(function (p) { t.delete(p); });
+    }
+  } catch (e) { console.warn('[files] not kept: ' + e); }
+}
+
+function pvzNeed(u) {
+  var p = normPath(u);
+  if (PVZ_FILES[p]) return Promise.resolve(true);
+  return busy[p] = busy[p] || (async function () {
+    try {
+      var r = await fetchMirror(p);
+      if (r.status !== 200) return false;
+      if (p.indexOf(BUNDLES) !== 0) { await r.arrayBuffer(); return true; }
+      var b = await r.blob(), now = PVZ_FILES[p] = URL.createObjectURL(b);
+      if (db && FILES[p]) storing[p] = (async function () {
+        try {
+          await done(table('readwrite').put({ h: FILES[p][0], b: b }, p));
+          PVZ_FILES[p] = URL.createObjectURL((await done(table('readonly').get(p))).b);
+          setTimeout(function () { URL.revokeObjectURL(now); }, 60000);
+        } catch (e) { pvzKeep.full = true; }
+        delete storing[p];
+      })();
+      return true;
+    } catch (e) {
+      return false;
+    } finally { delete busy[p]; }
+  })();
+}
+
+async function pvzKeep(u) {
+  var p = normPath(u), ok = await pvzNeed(p);
+  if (storing[p]) await storing[p];
+  return ok;
+}
+
+async function part(name, type, got) {
+  var b = await Promise.all(PARTS[name].map(async function (u) {
+    var r = await fetchMirror(u);
+    var chunks = [], d = r.body.getReader(), x;
+    while (!(x = await d.read()).done) { chunks.push(x.value); got(x.value.length); }
+    return new Blob(chunks);
+  }));
+  var raw = await new Response(new Blob(b).stream().pipeThrough(new DecompressionStream('gzip'))).blob();
+  return URL.createObjectURL(new Blob([raw], { type: type }));
+}
+
+async function loadScriptFromMirrors(relPath) {
+  var r = await fetchMirror(relPath);
+  var code = await r.text();
+  return new Promise(function (ok, no) {
+    var s = document.createElement('script');
+    s.src = URL.createObjectURL(new Blob([code], { type: 'application/javascript' }));
+    s.onload = ok;
+    s.onerror = function () { no(new Error('Failed to execute ' + relPath)); };
+    document.body.appendChild(s);
+  });
+}
+
+(async function () {
+  var msg = document.getElementById('msg'), fill = document.getElementById('fill');
+  try {
+    msg.textContent = 'Loading audio helpers…';
+    await loadScriptFromMirrors('Build/wem.e514052657.js');
+    await loadScriptFromMirrors('Build/pvzaudio.a1de6a3319.js');
+
+    msg.textContent = 'Loading manifest…';
+    FILES = await json('files.json', {});
+    await openStore();
+
+    var pre = await json('preload.json', { boot: [], sounds: [], bytes: 0 });
+    var sum = 0, got = function (n) {
+      sum += n;
+      if (pre.bytes) fill.style.width = Math.min(100, 100 * sum / pre.bytes) + '%';
+    };
+
+    msg.textContent = 'Downloading game data…';
+    var both = await Promise.all([
+      part('WebBuild.data', 'application/octet-stream', got),
+      part('WebBuild.wasm', 'application/wasm', got),
+      Promise.all((pre.boot || []).map(function (u) {
+        return pvzNeed(u).catch(function () {}).then(function () {
+          var key = normPath(u);
+          got(FILES[key] ? FILES[key][1] : 0);
+        });
+      }))
+    ]);
+    var data = both[0], code = both[1];
+
+    msg.textContent = 'Starting Unity…';
+    await loadScriptFromMirrors(PARTS['WebBuild.loader.js'][0]);
+    var fwRes = await fetchMirror(PARTS['WebBuild.framework.js'][0]);
+    var fwUrl = URL.createObjectURL(new Blob([await fwRes.text()], { type: 'application/javascript' }));
+
+    CONFIG.streamingAssetsUrl = ACTIVE_BASE + 'StreamingAssets';
+
+    window.unity = await createUnityInstance(c, Object.assign({
+      arguments: [],
+      dataUrl: data,
+      codeUrl: code,
+      frameworkUrl: fwUrl
+    }, CONFIG, {
+      devicePixelRatio: Math.min(devicePixelRatio || 1, 2)
+    }), function (p) {
+      fill.style.width = 100 * p + '%';
+    });
+
+    document.getElementById('load').remove();
+  } catch (e) {
+    console.error('[start] ' + (e && e.stack || e));
+    msg.textContent = navigator.onLine
+      ? 'The game could not start: ' + e
+      : 'No internet, and this browser has not kept the game yet. Open it once with internet.';
+  }
+})();
+</script>
+</body>
+</html>
